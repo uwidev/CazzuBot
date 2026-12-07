@@ -10,12 +10,13 @@ from core.bot import CazzuBot
 from core.errors import UserInputError
 from core.models import FrogItemKey, FrogState
 from core.tips import get_tip
-from core.window import command_window, window_success
+from core.window import command_window, window_success, window_warn
 
 from plugins.misc.asset import random_footer_icon
 
 from . import db as frog_db
 from . import factory
+from . import transfer as frog_transfer
 from .species import SPECIES, Species
 
 loader = lightbulb.Loader()
@@ -332,6 +333,58 @@ class Resync(
             await window.flush()  # ack early before the big UPDATE
             await frog_db.sync_with_frog_logs(bot.db)
             window.success("Lifetime captures synced.")
+
+
+@frog.register
+class Transfer(
+    lightbulb.SlashCommand,
+    name="transfer",
+    description="Move a member's whole frog account to another member.",
+    hooks=[utils.OWNER_ONLY],
+):
+    """Move every frog stack, capture total and capture log row."""
+
+    source = lightbulb.user("source", "The member to move frogs from")
+    target = lightbulb.user("target", "The member to move frogs onto")
+
+    @lightbulb.invoke
+    async def invoke(self, ctx: lightbulb.Context) -> None:
+        """Confirm, then move the frog account in one transaction."""
+        bot = utils.bot_from(ctx)
+        if self.source.id == self.target.id:
+            await window_warn(ctx, "Pick two different members")
+            return
+        if not await utils.author_confirm(
+            ctx,
+            f"Move {self.source.display_name}'s whole frog account onto "
+            f"{self.target.display_name}? This merges both inventories "
+            "and re-attributes every capture log row.",
+        ):
+            return
+        async with command_window(ctx) as window:
+            window.info("Moving the frog account...")
+            result = await frog_transfer.transfer_account(
+                bot.db, self.source.id, self.target.id
+            )
+            names = {species.key: species.name for species in SPECIES}
+            parts = [
+                f"{names[key]}"
+                f"{' (frozen)' if state is FrogState.FROZEN else ''}"
+                f" ×{qty}"
+                for key, state, qty in result.species
+            ]
+            if result.remains:
+                parts.append(f"Frog Remains ×{result.remains}")
+            detail = ", ".join(parts) or "no frog stacks"
+            captured = result.captures
+            rows = result.log_rows
+            window.success(
+                f"Moved {self.source.display_name}'s frogs to "
+                f"{self.target.display_name}: {detail}; "
+                f"{captured:,} "
+                f"capture{'s' if captured != 1 else ''} "
+                f"({rows} log row{'s' if rows != 1 else ''})."
+            )
 
 
 frog_debug = frog.subgroup("debug", "Owner debug helpers.")

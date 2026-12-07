@@ -222,6 +222,52 @@ class Resync(
             window.success("Lifetime exp synced.")
 
 
+@experience.register
+class Transfer(
+    lightbulb.SlashCommand,
+    name="transfer",
+    description="Move a member's whole exp account to another member.",
+    hooks=[utils.OWNER_ONLY],
+):
+    """Move every exp log row and the lifetime totals to another member."""
+
+    source = lightbulb.user("source", "The member to move exp from")
+    target = lightbulb.user("target", "The member to move exp onto")
+
+    @lightbulb.invoke
+    async def invoke(self, ctx: lightbulb.Context) -> None:
+        """Confirm, then re-attribute the exp account in one transaction."""
+        bot = utils.bot_from(ctx)
+        if self.source.id == self.target.id:
+            await window_warn(ctx, "Pick two different members")
+            return
+        if not await utils.author_confirm(
+            ctx,
+            f"Move {self.source.display_name}'s whole exp account onto "
+            f"{self.target.display_name}? This re-attributes every exp "
+            "log row.",
+        ):
+            return
+        # serialize against the message pipeline: on_message takes these
+        # same per-user locks before awarding, so no award can interleave
+        first, second = sorted((self.source.id, self.target.id))
+        lock_first = _exp_locks.setdefault(first, asyncio.Lock())
+        lock_second = _exp_locks.setdefault(second, asyncio.Lock())
+        async with lock_first, lock_second:
+            async with command_window(ctx) as window:
+                window.info("Moving the exp account...")
+                result = await exp_db.transfer_account(
+                    bot.db, self.source.id, self.target.id
+                )
+                window.success(
+                    f"Moved {result.lifetime:,} exp and "
+                    f"{result.log_rows} log "
+                    f"row{'s' if result.log_rows != 1 else ''} from "
+                    f"{self.source.display_name} to "
+                    f"{self.target.display_name}."
+                )
+
+
 experience_quiet = experience.subgroup(
     "quiet", "Channels where level-up messages are suppressed."
 )

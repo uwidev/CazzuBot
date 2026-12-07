@@ -23,6 +23,7 @@ from plugins.frogs.extension import (
     DebugFreeze,
     FrogCatalog,
     Register,
+    Transfer,
     View,
 )
 from plugins.frogs.species import SPECIES, by_key
@@ -1056,3 +1057,55 @@ async def test_cleanup_dangling_frogs(
     expected = [(channel.id, mid)] if with_message and with_button else []
     assert rest_of(seeded_bot).deleted == expected
     assert await frog_db.get_frog_messages(seeded_bot.db) == []
+
+
+async def test_transfer_command_moves_account(
+    bot: CazzuBot,
+    ctx: FakeContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The owner command moves the sender's whole frog account."""
+
+    async def _confirm(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    monkeypatch.setattr("core.utils.author_confirm", _confirm)
+    source = FakeMember(id=500, name="marisa")
+    target = FakeMember(id=600, name="sakuya")
+    now = pendulum.now("UTC")
+    await frog_db.modify_inventory(
+        bot.db, source.id, FrogItemKey.BASIC, FrogState.NORMAL, 2
+    )
+    await frog_db.modify_capture(bot.db, source.id, 2)
+    for _ in range(2):
+        await frog_db.add_capture_log(
+            bot.db,
+            source.id,
+            now,
+            waited_for=1.0,
+            species_key=FrogItemKey.BASIC,
+        )
+
+    await invoke_command(Transfer(), ctx, source=source, target=target)
+
+    content = ctx.sent[-1].content
+    assert "Moved marisa's frogs to sakuya" in content
+    assert "Basic Frog ×2" in content
+    assert "2 captures (2 log rows)" in content
+    assert await frog_db.total_inventory(bot.db, source.id) == 0
+    assert (
+        await frog_db.get_inventory(bot.db, target.id, FrogItemKey.BASIC)
+        == 2
+    )
+
+
+async def test_transfer_same_member_warns(
+    bot: CazzuBot,
+    ctx: FakeContext,
+) -> None:
+    """Transferring onto yourself is refused before any confirmation."""
+    user = FakeMember(id=500, name="marisa")
+
+    await invoke_command(Transfer(), ctx, source=user, target=user)
+
+    assert ctx.sent[-1].content == "⚠︎ Pick two different members"

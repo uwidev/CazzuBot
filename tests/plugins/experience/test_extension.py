@@ -20,6 +20,7 @@ from plugins.experience.extension import (
     Leaderboard,
     QuietAdd,
     TopMenu,
+    Transfer,
     View,
 )
 from tests.fakes import (
@@ -229,3 +230,40 @@ async def test_quiet_add_then_warn(
 
     await invoke_command(QuietAdd(), ctx, channel=channel)
     assert ctx.sent[-1].content == "⚠︎ Channel already in the quiet list"
+
+
+async def test_transfer_moves_whole_account(
+    bot: CazzuBot,
+    ctx: FakeContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The owner command re-attributes the sender's whole exp account."""
+
+    async def _confirm(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    monkeypatch.setattr("core.utils.author_confirm", _confirm)
+    source = FakeUser(id=500, name="marisa")
+    target = FakeUser(id=600, name="sakuya")
+    await _seed_exp(bot, source.id, 70)
+    await _seed_exp(bot, target.id, 30)
+
+    await invoke_command(Transfer(), ctx, source=source, target=target)
+
+    assert "Moved 100 exp and 1 log row" in ctx.sent[-1].content
+    assert "from marisa to sakuya" in ctx.sent[-1].content
+    assert await exp_db.get_member_exp(bot.db, source.id) is None
+    moved = await exp_db.get_member_exp(bot.db, target.id)
+    assert moved is not None and moved.lifetime == 100
+
+
+async def test_transfer_same_member_warns(
+    bot: CazzuBot,
+    ctx: FakeContext,
+) -> None:
+    """Transferring onto yourself is refused before any confirmation."""
+    user = FakeUser(id=500, name="marisa")
+
+    await invoke_command(Transfer(), ctx, source=user, target=user)
+
+    assert ctx.sent[-1].content == "⚠︎ Pick two different members"

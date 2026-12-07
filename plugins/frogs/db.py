@@ -163,6 +163,55 @@ async def modify_capture(db: Database, uid: int, modify: int) -> None:
     )
 
 
+async def capture_count(db: Database, uid: int) -> int:
+    """A member's lifetime capture counter (0 when they have no row)."""
+    val = await db.fetchval(
+        "SELECT capture FROM member_frog WHERE uid = ?", uid
+    )
+    return int(val or 0)
+
+
+async def merge_capture(db: Database, src_uid: int, dst_uid: int) -> int:
+    """Fold ``src_uid``'s lifetime capture counter into ``dst_uid``'s.
+
+    Returns the destination's merged total; the source's row is dropped.
+    Like :func:`modify_capture`, a missing destination row is inserted.
+    The nightly ``sync_with_frog_logs`` rebuilds the same total from the
+    (moved) capture log rows.
+    """
+    src = await capture_count(db, src_uid)
+    dst = await capture_count(db, dst_uid)
+    if src or dst:
+        await db.execute(
+            """
+			INSERT INTO member_frog (uid, capture)
+			VALUES (?, ?)
+			ON CONFLICT (uid) DO UPDATE SET
+				capture = member_frog.capture + excluded.capture
+			""",
+            dst_uid,
+            src,
+        )
+    await db.execute("DELETE FROM member_frog WHERE uid = ?", src_uid)
+    return src + dst
+
+
+async def move_capture_log(
+    db: Database, src_uid: int, dst_uid: int
+) -> int:
+    """Re-attribute every capture log row from one member to another.
+
+    Rows keep their original timestamps, so the seasonal capture ladder
+    and the lifetime collection book follow the transfer. Returns the
+    number of rows moved.
+    """
+    return await db.execute(
+        "UPDATE member_frog_log SET uid = ? WHERE uid = ?",
+        dst_uid,
+        src_uid,
+    )
+
+
 async def lifetime_ranked(db: Database) -> list[tuple[int, int, int]]:
     """All members ranked by lifetime captures: [(rank, uid, capture)]."""
     rows = await db.fetchall(

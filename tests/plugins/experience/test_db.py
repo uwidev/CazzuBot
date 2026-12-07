@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pendulum
+import pytest
 
 from core.bot import CazzuBot
 from core.models import MemberExpLogSourceEnum
@@ -129,3 +130,77 @@ async def test_update_member_exp(bot: CazzuBot) -> None:
     )
     member = await exp_db.get_member_exp(bot.db, _UID)
     assert member is not None and member.msg_cnt == 5
+
+
+async def test_transfer_account_moves_logs_and_totals(
+    bot: CazzuBot,
+) -> None:
+    """A transfer re-attributes every log row and merges both totals.
+
+    Lifetime sums, the daily message count keeps the higher value (the
+    two members' day counts are not additive), and the later cooldown
+    wins. Moved rows keep their timestamps, so the seasonal ladder and
+    the daily resync agree with the merged lifetime.
+    """
+    now = pendulum.now("UTC")
+    src, dst = 500, 600
+    await exp_db.add_member_exp(
+        bot.db,
+        src,
+        lifetime=70,
+        msg_cnt=9,
+        cdr=now.add(hours=2).isoformat(),
+    )
+    await exp_db.add_member_exp(
+        bot.db,
+        dst,
+        lifetime=30,
+        msg_cnt=4,
+        cdr=now.add(hours=1).isoformat(),
+    )
+    await exp_db.add_exp_log(bot.db, src, 70, now)
+    await exp_db.add_exp_log(bot.db, dst, 30, now)
+
+    result = await exp_db.transfer_account(bot.db, src, dst)
+
+    assert result.lifetime == 100
+    assert result.msg_cnt == 9
+    assert result.cdr == now.add(hours=2)
+    assert result.log_rows == 1
+
+    assert await exp_db.get_member_exp(bot.db, src) is None
+    moved = await exp_db.get_member_exp(bot.db, dst)
+    assert moved is not None and moved.lifetime == 100
+    assert moved.msg_cnt == 9 and moved.cdr == now.add(hours=2)
+
+    season = (now.month - 1) // 3
+    assert await exp_db.seasonal_exp(bot.db, dst, now.year, season) == 100
+    assert await exp_db.seasonal_exp(bot.db, src, now.year, season) == 0
+    # the daily resync lands on the same totals
+    await exp_db.sync_with_exp_logs(bot.db)
+    resynced = await exp_db.get_member_exp(bot.db, dst)
+    assert resynced is not None and resynced.lifetime == 100
+
+
+async def test_transfer_account_without_rows_moves_logs(
+    bot: CazzuBot,
+) -> None:
+    """Log-only members (no ``member_exp`` row) still move their history."""
+    now = pendulum.now("UTC")
+    src, dst = 501, 601
+    await exp_db.add_exp_log(bot.db, src, 25, now)
+
+    result = await exp_db.transfer_account(bot.db, src, dst)
+
+    assert result.lifetime == 0
+    assert result.log_rows == 1
+    assert await exp_db.get_member_exp(bot.db, dst) is None
+    season = (now.month - 1) // 3
+    assert await exp_db.seasonal_exp(bot.db, dst, now.year, season) == 25
+
+
+async def test_transfer_account_rejects_same_member(
+    bot: CazzuBot,
+) -> None:
+    with pytest.raises(ValueError):
+        await exp_db.transfer_account(bot.db, _UID, _UID)

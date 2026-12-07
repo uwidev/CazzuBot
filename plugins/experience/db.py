@@ -244,3 +244,79 @@ async def sync_with_exp_logs(db: Database) -> None:
 		""",
         _CHAT_SOURCE,
     )
+
+
+# -- account transfer ------------------------------------------------------
+
+
+@dataclass(slots=True)
+class ExpTransfer:
+    """What one whole-account exp move did (the command's report input)."""
+
+    lifetime: int
+    msg_cnt: int
+    cdr: pendulum.DateTime | None
+    log_rows: int
+
+
+def _later_cdr(
+    a: pendulum.DateTime | None, b: pendulum.DateTime | None
+) -> pendulum.DateTime | None:
+    """The later of two exp cooldowns (None when both are absent)."""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return max(a, b)
+
+
+async def transfer_account(
+    db: Database, src_uid: int, dst_uid: int
+) -> ExpTransfer:
+    """Move a member's whole exp account onto another member.
+
+    Every ``member_exp_log`` row is re-attributed to ``dst_uid`` with its
+    original timestamp, so the seasonal ladder follows the transfer. The
+    two ``member_exp`` totals merge: lifetime sums, the daily message
+    count keeps the higher of the two (both members' day counts would
+    otherwise double), and the later cooldown wins. The source row is
+    dropped. The whole move is one transaction (``db.transaction``).
+
+    The moved log rows keep their exp, so the daily
+    ``sync_with_exp_logs`` rebuilds the same lifetime the merge produced.
+    """
+    if src_uid == dst_uid:
+        raise ValueError("Cannot transfer a member's exp onto themselves")
+
+    async with db.transaction():
+        src = await get_member_exp(db, src_uid)
+        dst = await get_member_exp(db, dst_uid)
+        log_rows = await db.execute(
+            "UPDATE member_exp_log SET uid = ? WHERE uid = ?",
+            dst_uid,
+            src_uid,
+        )
+        if src is None and dst is None:
+            return ExpTransfer(0, 0, None, log_rows)
+
+        lifetime = (src.lifetime if src else 0) + (
+            dst.lifetime if dst else 0
+        )
+        msg_cnt = max(src.msg_cnt if src else 0, dst.msg_cnt if dst else 0)
+        cdr = _later_cdr(
+            src.cdr if src else None, dst.cdr if dst else None
+        )
+        await db.execute(
+            """
+			INSERT OR REPLACE INTO member_exp
+				(uid, lifetime, msg_cnt, cdr)
+			VALUES (?, ?, ?, ?)
+			""",
+            dst_uid,
+            lifetime,
+            msg_cnt,
+            cdr.isoformat() if cdr else None,
+        )
+        await db.execute("DELETE FROM member_exp WHERE uid = ?", src_uid)
+
+    return ExpTransfer(lifetime, msg_cnt, cdr, log_rows)

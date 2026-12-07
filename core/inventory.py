@@ -211,6 +211,37 @@ async def move_all(
     await db.execute("DELETE FROM inventory WHERE item = ?", src.key)
 
 
+async def move_member(
+    db: Database,
+    src_uid: int,
+    dst_uid: int,
+    *,
+    prefix: str | None = None,
+) -> None:
+    """Fold one member's stacks into another, merging where both hold.
+
+    ``prefix`` narrows the move to one item namespace (``"frog:"`` for the
+    frog account transfer). Destination stacks merge by quantity and the
+    source's rows are dropped, so the destination ends up holding exactly
+    the sum. Callers that need atomicity with other writes wrap it in
+    ``db.transaction()`` (the frog transfer does).
+    """
+    if src_uid == dst_uid:
+        raise ValueError("Cannot move a member's inventory onto itself")
+    where, args = _prefix_where(src_uid, prefix)
+    await db.execute(
+        f"""
+		INSERT INTO inventory (uid, item, qty)
+		SELECT ?, item, qty FROM inventory WHERE {where}
+		ON CONFLICT (uid, item) DO UPDATE SET
+			qty = inventory.qty + excluded.qty
+		""",
+        dst_uid,
+        *args,
+    )
+    await db.execute(f"DELETE FROM inventory WHERE {where}", *args)
+
+
 class Inventory:
     """The inventory service on the bot (``bot.inventory``).
 
@@ -266,3 +297,15 @@ class Inventory:
     async def move_all(self, src: InventoryKey, dst: InventoryKey) -> None:
         """Fold every member's ``src`` stack into ``dst``."""
         return await move_all(self.bot.db, src, dst)
+
+    async def move_member(
+        self,
+        src_uid: int,
+        dst_uid: int,
+        *,
+        prefix: str | None = None,
+    ) -> None:
+        """Fold one member's stacks (optionally one namespace) into another."""
+        return await move_member(
+            self.bot.db, src_uid, dst_uid, prefix=prefix
+        )

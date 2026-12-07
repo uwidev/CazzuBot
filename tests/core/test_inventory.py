@@ -10,6 +10,7 @@ from core.inventory import (
     add,
     get,
     move_all,
+    move_member,
     rows,
     rows_indexed,
     total,
@@ -86,6 +87,35 @@ async def test_move_all_is_idempotent(inv_db: Database) -> None:
 
     assert await get(inv_db, 1, frozen) == 3
     assert await get(inv_db, 1, normal) == 0
+
+
+async def test_move_member_merges_and_drops_source(
+    inv_db: Database,
+) -> None:
+    """One member's stacks fold into another, namespace-filtered."""
+    normal = _Item("frog:leaf_frog:normal")
+    frozen = _Item("frog:leaf_frog:frozen")
+    await add(inv_db, 1, normal, 3)
+    await add(inv_db, 1, frozen, 1)
+    await add(inv_db, 2, normal, 2)
+    await add(inv_db, 2, _Item("badge:first_capture"), 5)
+
+    await move_member(inv_db, 1, 2, prefix="frog:")
+
+    assert await get(inv_db, 2, normal) == 5  # 2 + 3 merged
+    assert await get(inv_db, 2, frozen) == 1
+    assert await get(inv_db, 2, _Item("badge:first_capture")) == 5
+    assert await total(inv_db, 1) == 0  # source rows dropped
+
+    # without a prefix the whole ledger moves
+    await add(inv_db, 1, _Item("badge:first_capture"), 2)
+    await move_member(inv_db, 1, 2)
+    assert await get(inv_db, 2, _Item("badge:first_capture")) == 7
+
+
+async def test_move_member_rejects_same_uid(inv_db: Database) -> None:
+    with pytest.raises(ValueError):
+        await move_member(inv_db, 1, 1)
 
 
 # -- derived indices (grid slots address items deterministically) -----------
