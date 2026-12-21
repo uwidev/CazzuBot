@@ -162,18 +162,18 @@ C. experience / levels / ranks (cross-plugin flow)
     ~~~~
 
     File
-    “/mnt/hdd/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/commands/execution.py”,
+    “/mnt/nas/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/commands/execution.py”,
     line 247, in \_run await getattr(self.\_context.command,
     self.\_context.command\_data.invoke\_method)(\*command\_invoke\_args) File
-    “/mnt/hdd/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/linkd/solver.py”,
+    “/mnt/nas/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/linkd/solver.py”,
     line 440, in \_\_call return await
     utils.maybe\_await(self.\_func(self.\_self, \*args, \*\*new\_kwargs))
     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ File
-    “/mnt/hdd/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/linkd/utils.py”,
+    “/mnt/nas/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/linkd/utils.py”,
     line 101, in maybe\_await return await item ^^^^^^^^^^ File
-    “/mnt/hdd/proj/high/in/CazzuBot/plugins/levels/extension.py”, line 78, in
+    “/mnt/nas/proj/high/in/CazzuBot/plugins/levels/extension.py”, line 78, in
     invoke await templates.send(ctx, msg\_json) File
-    “/mnt/hdd/proj/high/in/CazzuBot/cazzubot/templates.py”, line 199, in send
+    “/mnt/nas/proj/high/in/CazzuBot/cazzubot/templates.py”, line 199, in send
     return await destination.send( ^^^^^^^^^^^^^^^^ AttributeError: ‘Context’
     object has no attribute ‘send’
 
@@ -181,9 +181,9 @@ The above exception was the direct cause of the following exception:
 
 Traceback (most recent call last):
 File
-“/mnt/hdd/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/client.py”,
+“/mnt/nas/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/client.py”,
 line 1118, in \_execute\_command\_context await pipeline.\_run() File
-“/mnt/hdd/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/commands/execution.py”,
+“/mnt/nas/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/commands/execution.py”,
 line 269, in \_run raise exceptions.ExecutionPipelineFailedException( …\<4
 lines>… ) lightbulb.exceptions.ExecutionPipelineFailedException: execution of
 command ‘level demo’ failed
@@ -213,33 +213,33 @@ D. frogs
 
 Traceback (most recent call last):
 File
-“/mnt/hdd/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/client.py”,
+“/mnt/nas/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/client.py”,
 line 1220, in handle\_interaction await
 self.handle\_interaction\_create(event.interaction) File
-“/mnt/hdd/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/client.py”,
+“/mnt/nas/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/client.py”,
 line 1185, in handle\_interaction\_create await
 self.handle\_component\_interaction(interaction,
 initial\_response\_sent\_event) File
-“/mnt/hdd/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/client.py”,
+“/mnt/nas/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/client.py”,
 line 1160, in handle\_component\_interaction await
 menu.on\_interaction(interaction, initial\_response\_sent) File
-“/mnt/hdd/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/components/menus.py”,
+“/mnt/nas/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/components/menus.py”,
 line 665, in on\_interaction await callback(context) File
-“/mnt/hdd/proj/high/in/CazzuBot/cazzubot/utils.py”, line 194, in \_yes await
+“/mnt/nas/proj/high/in/CazzuBot/cazzubot/utils.py”, line 194, in \_yes await
 self.\_finish(mctx, True) File
-“/mnt/hdd/proj/high/in/CazzuBot/cazzubot/utils.py”, line 190, in \_finish await
+“/mnt/nas/proj/high/in/CazzuBot/cazzubot/utils.py”, line 190, in \_finish await
 mctx.edit\_response(mctx.interaction.id, component=None) File
-“/mnt/hdd/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/context.py”,
+“/mnt/nas/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/lightbulb/context.py”,
 line 230, in edit\_response return await self.interaction.edit\_message(
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ …\<11 lines>… ) ^ File
-“/mnt/hdd/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/hikari/webhooks.py”,
+“/mnt/nas/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/hikari/webhooks.py”,
 line 424, in edit\_message return await self.app.rest.edit\_webhook\_message(
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ …\<13 lines>… ) ^ File
-“/mnt/hdd/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/hikari/impl/rest.py”,
+“/mnt/nas/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/hikari/impl/rest.py”,
 line 2252, in edit\_webhook\_message response = await self.\_request(route,
 json=body, query=query, auth=None)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ File
-“/mnt/hdd/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/hikari/impl/rest.py”,
+“/mnt/nas/proj/high/in/CazzuBot/.venv/lib/python3.14/site-packages/hikari/impl/rest.py”,
 line 925, in \_request raise await net.generate\_error\_response(response)
 hikari.errors.NotFoundError: Not Found 404: (10015) ‘Unknown Webhook’ for
 https://discord.com/api/v10/webhooks/1424584066295922710/aW50ZXJhY3Rpb246MTUzNTgwNDIyNjQzNTgxNzUzMjpuTEpkdnREeDh4VzlsRGNScHRvdktLNThDa1VRU0FDcE9pQldtNzZGeTJsaXJPZ21IM0NqSHdPYURTdHVNQzhYQjdSWUJMQlFmamVaRFlvcXhOQWpXS2piZWdibFNqS1lxaDVNMVFYQzZiOURGelV0TWhCSGpvM3Y2Qms3RU1DYw/messages/1535804226435817532?with\_components=true

@@ -26,3 +26,4 @@ docker-compose*.y*ml
 paper.pdf
 paper.txt
 reasonix.toml
+PROD/

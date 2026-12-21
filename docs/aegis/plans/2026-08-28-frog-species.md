@@ -402,7 +402,7 @@ Risks
 Tasks
 =====
 
-> Every command runs from the repo root (`/mnt/hdd/proj/high/in/CazzuBot`
+> Every command runs from the repo root (`/mnt/nas/proj/high/in/CazzuBot`
 > or wherever the checkout lives). Green gates: `uv run ruff check .`,
 > `uv run basedpyright`, the targeted pytest files, and at the end
 > `uv run pytest -q`.

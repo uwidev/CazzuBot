@@ -6,8 +6,9 @@ cards or the tree).
 
 ## Where you are
 
- -  Workspace / repo: `/mnt/hdd/proj/high/in/CazzuBot` (branch `prod`, HEAD
-    `69dbdc6` — a WIP checkpoint; AGENTS.md is authoritative for conventions).
+ -  Workspace / repo: `/mnt/nas/proj/high/in/CazzuBot` — canonical local
+    development checkout (branch `main`; AGENTS.md is authoritative for
+    conventions).
  -  DSH taskboard project id (workspaceId): `c7f1ea2e-e022-45aa-a69a-3b1bd443ca42`.
  -  Tool: load the `working-the-taskboard` skill, then list the board:
     `taskboard_list` (filter workspaceId + status=todo).
@@ -47,9 +48,9 @@ cards or the tree).
         (title text "Cluster Frog burst!" vs "…just bursted!!")
      -  `tests/integration/test_frog_driver.py` (2 cluster/capture cases)
      -  `tests/plugins/frogs/test_species.py` (2 weight/shape cases)
- -  Live prod DB (read-only in sandbox): `/mnt/tmp/CazzuBot/data/cazzubot.db`
-    — query with `sqlite3 'file:...?immutable=1'`. Dev DB: `data/cazzubot-dev.db`
-    in the repo. NEVER modify prod files.
+ -  Live prod checkout + DB: Pi `192.168.1.3`, `/home/timmy/CazzuBot`
+    (`cazzubot.service`). Read-only queries only; NEVER modify prod files
+    unless explicitly authorized. Dev DB: `data/cazzubot-dev.db` in the repo.
 
 ## Remaining claimable todo cards (all normal urgency, no comments, no
 dependency edges) — suggested order

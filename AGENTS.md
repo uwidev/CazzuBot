@@ -5,6 +5,11 @@ Discord bot for Club Cirno — v2 rewrite: plugin-based, SQLite, single guild.
 Python 3.14 + hikari 2.5 + hikari-lightbulb 3.2 + aiosqlite, managed with uv.
 Runs as `main.py`. Slash-only (guild-scoped).
 
+Canonical local development checkout:
+`/mnt/nas/proj/high/in/CazzuBot` (NAS copy; the old `/mnt/hdd` checkout is
+retired). Production runs on the Pi at `192.168.1.3` in
+`/home/timmy/CazzuBot` under `cazzubot.service`.
+
 
 Entry point & running
 ---------------------
@@ -183,8 +188,8 @@ Guild safety
  -  **Development guild `408801760581386245` is free to mutate** for
     CLI/testing validation. CLI defaults to develop bot+guild.
     Always point `--file` at a temp manifest during dev-guild tests.
- -  Production files (`/mnt/tmp/CazzuBot`) are never modified unless the
-    user explicitly allows it per-turn. All work lives on `main`.
+ -  Production files (Pi `/home/timmy/CazzuBot`) are never modified unless
+    the user explicitly allows it per-turn. All work lives on `main`.
  -  This repo is worked on by parallel agent sessions — `git status` +
     file mtimes before claiming suite state.
 
