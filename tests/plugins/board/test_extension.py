@@ -759,3 +759,139 @@ async def test_board_weekly_command_runs_flow_via_driver(
     assert pid is not None
     # poll items = the canonical channel's 2 images (one scoped list)
     assert len(await poll_db.get_items(full_bot.db, pid)) == 2
+
+
+async def test_board_auto_toggles_schedule_and_weeks(
+    seeded_bot: CazzuBot,
+    fake_guild,
+    author: FakeMember,
+    channel,
+) -> None:
+    """``/board auto`` shows/changes the switch and automatic lookback."""
+    from plugins.board import extension as board_ext
+    from plugins.board.weekly import (
+        is_weekly_enabled,
+        once_weekly_lookback_weeks,
+        weekly_lookback_weeks,
+    )
+
+    ctx = _ctx(seeded_bot, author, channel, fake_guild)
+    await invoke_command(
+        board_ext.Auto(), ctx, enabled=False, weeks=2, once_weeks=2
+    )
+
+    assert not await is_weekly_enabled(seeded_bot)
+    assert await weekly_lookback_weeks(seeded_bot) == 2
+    assert await once_weekly_lookback_weeks(seeded_bot) == 2
+    assert await seeded_bot.scheduler.get("board_weekly") == []
+    assert "off" in (ctx.sent[-1].content or "")
+    assert "2 week(s)" in (ctx.sent[-1].content or "")
+    assert "one-time catch-up on next run: 2 week(s)" in (
+        ctx.sent[-1].content or ""
+    )
+
+    ctx.sent.clear()
+    await invoke_command(board_ext.Auto(), ctx, enabled=True)
+
+    assert await is_weekly_enabled(seeded_bot)
+    assert len(await seeded_bot.scheduler.get("board_weekly")) == 1
+    assert "on" in (ctx.sent[-1].content or "")
+
+
+async def test_scrape_date_range_targets_inclusive_days(
+    seeded_bot: CazzuBot,
+    fake_guild,
+    author: FakeMember,
+    channel,
+    monkeypatch,
+) -> None:
+    """start/end scrape exactly the inclusive date range, not a week."""
+    from plugins.board import extension as board_ext
+
+    monkeypatch.setattr(board_ext, "_download_url", _hash_download)
+    rest = rest_of(seeded_bot)
+    start = pendulum.datetime(2025, 12, 1, tz="UTC")
+    for i, when in enumerate(
+        (start.add(hours=2), start.add(days=9), start.add(days=10)),
+        start=1,
+    ):
+        rest.messages[(99, i)] = FakeMessage(
+            id=i,
+            author=author,
+            channel_id=99,
+            created_at=when,
+            attachments=[
+                FakeAttachment(
+                    id=i,
+                    filename=f"r{i}.png",
+                    url=f"https://example.com/r{i}.png",
+                )
+            ],
+        )
+
+    ctx = _ctx(seeded_bot, author, channel, fake_guild)
+    await invoke_command(
+        board_ext.Scrape(), ctx, start="2025-12-01", end="2025-12-10"
+    )
+
+    rows = await db.get_week_images(
+        seeded_bot.db,
+        start.isoformat(),
+        pendulum.datetime(2025, 12, 11, tz="UTC").isoformat(),
+        99,
+    )
+    assert len(rows) == 2
+    flushed = ctx.sent[-1].content or ""
+    assert "Scraped 2 new image(s)" in flushed
+    assert "2025-12-01 to 2025-12-10" in flushed
+
+
+async def test_post_date_range_uses_range_header(
+    seeded_bot: CazzuBot,
+    fake_guild,
+    author: FakeMember,
+    channel,
+    monkeypatch,
+) -> None:
+    """posting a date range labels the grid with those dates."""
+    from plugins.board import extension as board_ext
+
+    monkeypatch.setattr(board_ext, "_download_url", _hash_download)
+    start = pendulum.datetime(2025, 12, 1, tz="UTC")
+    for i in range(2):
+        await db.add_image(
+            seeded_bot.db,
+            start.add(days=i, hours=1).isoformat(),
+            f"https://example.com/range-post{i}.png",
+            f"https://discord.com/channels/2/99/{10 + i}",
+            f"hash-range-{i}",
+            99,
+            10 + i,
+        )
+
+    ctx = _ctx(seeded_bot, author, channel, fake_guild)
+    await invoke_command(
+        board_ext.Post(),
+        ctx,
+        start="2025-12-01",
+        end="2025-12-02",
+        columns=2,
+        cell_size=64,
+    )
+
+    content = ctx.sent[-1].content or ""
+    assert content.startswith("2025-12-01 to 2025-12-02 — 2 image(s)")
+    assert "[1](https://discord.com/channels/2/99/10)" in content
+
+
+async def test_weekly_command_rejects_partial_date_range(
+    seeded_bot: CazzuBot,
+    fake_guild,
+    author: FakeMember,
+    channel,
+) -> None:
+    from plugins.board import extension as board_ext
+
+    ctx = _ctx(seeded_bot, author, channel, fake_guild)
+    with pytest.raises(UserInputError):
+        await invoke_command(board_ext.Weekly(), ctx, start="2025-12-01")

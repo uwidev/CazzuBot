@@ -10,10 +10,12 @@ import random
 from datetime import datetime, timezone
 
 import pendulum
+import pytest
 from PIL import Image
 
 from core import utils
 from core.bot import CazzuBot
+from core.errors import UserInputError
 from plugins.board import db as board_db
 from plugins.board.logic import (
     MAX_IMAGES,
@@ -25,6 +27,12 @@ from plugins.board.logic import (
     in_week,
     is_animated,
     is_image_attachment,
+    parse_date_range,
+    period_description,
+    period_label,
+    period_phrase,
+    period_poll_label,
+    period_window_key,
     scrape_week,
 )
 from tests.fakes import FakeAttachment, FakeMember, FakeMessage, FakeRest
@@ -562,3 +570,65 @@ async def test_build_grid_all_dead_returns_empty(bot: CazzuBot) -> None:
 
     assert result.survivors == []
     assert result.pages == []
+
+
+# -- generic gathering windows ----------------------------------------------
+
+
+def test_single_sunday_week_keeps_week_labels() -> None:
+    start = pendulum.datetime(2026, 12, 13, tz="UTC")
+    end = start.add(days=7)
+    week_no, year = utils.week_number(start)
+
+    assert period_phrase(start, end) == f"week {week_no}"
+    assert period_label(start, end) == f"Week {week_no}"
+    assert period_poll_label(start, end) == f"W{week_no}"
+    assert period_window_key(start, end) == f"{year}-W{week_no:02}"
+    assert period_description(start, end) == (
+        "Which image best represents last week?"
+    )
+
+
+def test_multi_week_window_labels_weeks() -> None:
+    start = pendulum.datetime(2026, 12, 13, tz="UTC")
+    end = start.add(days=14)
+    first_no, _ = utils.week_number(start)
+    last_no, _ = utils.week_number(start.add(days=7))
+
+    assert period_phrase(start, end) == f"weeks {first_no}–{last_no}"
+    assert period_label(start, end) == f"Weeks {first_no}–{last_no}"
+    assert period_poll_label(start, end) == f"W{first_no}–{last_no}"
+    assert period_window_key(start, end) == (
+        f"{start.format('YYYY-MM-DD')}..{end.format('YYYY-MM-DD')}"
+    )
+    assert period_description(start, end) == (
+        "Which image best represents the last 2 weeks?"
+    )
+
+
+def test_arbitrary_date_range_uses_inclusive_dates() -> None:
+    start = pendulum.datetime(2025, 12, 1, tz="UTC")
+    end = pendulum.datetime(2025, 12, 11, tz="UTC")
+
+    assert period_phrase(start, end) == "2025-12-01 to 2025-12-10"
+    assert period_label(start, end) == "2025-12-01 to 2025-12-10"
+    assert period_poll_label(start, end) == "2025-12-01..2025-12-10"
+    assert period_description(start, end) == (
+        "Which image best represents 2025-12-01 to 2025-12-10?"
+    )
+
+
+def test_parse_date_range_is_inclusive_half_open() -> None:
+    start, end = parse_date_range("2025-12-01", "2025-12-10")
+
+    assert start == pendulum.datetime(2025, 12, 1, tz="UTC")
+    assert end == pendulum.datetime(2025, 12, 11, tz="UTC")
+
+
+def test_parse_date_range_rejects_bad_input() -> None:
+    with pytest.raises(UserInputError):
+        parse_date_range("2025-12-10", "2025-12-01")
+    with pytest.raises(UserInputError):
+        parse_date_range("12/01/2025", "2025-12-10")
+    with pytest.raises(UserInputError):
+        parse_date_range("2025-12-01", "not-a-date")

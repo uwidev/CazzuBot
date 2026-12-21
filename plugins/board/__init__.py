@@ -13,16 +13,19 @@ import logging
 
 from core import Plugin
 from core.bot import CazzuBot
-from core.scheduler import At
 from typing_extensions import override
 
 from . import db
-from .weekly import on_board_weekly_close, run_weekly
+from .weekly import (
+    CADENCE,
+    is_weekly_enabled,
+    once_weekly_lookback_weeks,
+    on_board_weekly_close,
+    run_weekly,
+    set_once_weekly_lookback_weeks,
+)
 
 _log = logging.getLogger(__name__)
-
-# Sunday 00:00 UTC — re-armed by on_board_weekly_due and on_load
-CADENCE = At(weekday=(6,), time="00:00")
 
 
 async def on_board_weekly_due(
@@ -34,16 +37,27 @@ async def on_board_weekly_due(
     Sunday), or a retry of a failed attempt. Re-arming last keeps the
     fired row live while the flow runs, so the scheduler's retry policy
     can bump it if the run raises.
+    An armed one-shot lookback applies to this fire only and is cleared
+    once the run returns; a raised run retries with it still armed.
     """
-    result = await run_weekly(bot)
+    if not await is_weekly_enabled(bot):
+        _log.info("board_weekly fire skipped: automatic flow is disabled")
+        return
+    once_weeks = await once_weekly_lookback_weeks(bot)
+    result = await run_weekly(bot, weeks=once_weeks)
+    if once_weeks is not None:
+        # consumed by this fire; a raised run retries before reaching here
+        await set_once_weekly_lookback_weeks(bot, None)
     _log.info(
-        "board_weekly fire: week=%s aborted=%s scraped=%d poll=%s",
+        "board_weekly fire: week=%s weeks=%s aborted=%s scraped=%d poll=%s",
         result.week_label,
+        once_weeks,
         result.aborted,
         result.scraped,
         result.poll_id,
     )
-    await bot.scheduler.arm("board_weekly", CADENCE)
+    if await is_weekly_enabled(bot):
+        await bot.scheduler.arm("board_weekly", CADENCE)
 
 
 class BoardPlugin(Plugin):
@@ -62,8 +76,16 @@ class BoardPlugin(Plugin):
 
     @override
     async def on_load(self, bot: CazzuBot) -> None:
-        """Arm the Sunday cadence — never clobber an existing row."""
-        await bot.scheduler.arm_if_rowless("board_weekly", CADENCE)
+        """Arm the Sunday cadence unless the flow is disabled.
+
+        An enabled flow never clobbers an existing row (a stale future or
+        overdue row is the catch-up path); a disabled flow drops any
+        leftover row so a later tick cannot run it.
+        """
+        if await is_weekly_enabled(bot):
+            await bot.scheduler.arm_if_rowless("board_weekly", CADENCE)
+        else:
+            await bot.scheduler.drop_tag("board_weekly")
 
 
 plugin = BoardPlugin()

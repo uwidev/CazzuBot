@@ -13,11 +13,19 @@ the same flow manually (``force=True``, bypassing the done-guard) for
 testing.
 
 Targets are selected by ``bot.config.guild_kind`` (loaded from
-``GUILD_ID_PROD``/``GUILD_ID_DEV`` in ``.env``): production scrapes the
-previous week with the production channels, development scrapes the
-current week with the development channels.
+``GUILD_ID_PROD``/``GUILD_ID_DEV`` in ``.env``): production ends at the
+just-ended week with the production channels, development uses the
+current week with the development channels. The window is generic: an
+explicit half-open ``start``/``end`` overrides the week math, and
+``weeks`` (or the persisted ``board.weekly.weeks`` setting) widens the
+default backwards. ``board.weekly.once_weeks`` is a one-shot override
+consumed by the next automatic fire. ``board.weekly.enabled`` gates
+automatic fires and ``/board auto`` is the switch. A manual run in
+flight blocks another run, so a command cannot stack a duplicate
+poll/ping on the scheduler.
 """
 
+import asyncio
 import logging
 import random
 from dataclasses import dataclass
@@ -28,9 +36,18 @@ import pendulum
 from core import utils
 from core.bot import CazzuBot
 from core.errors import UserInputError
+from core.scheduler import At
 
 from . import db as board_db
-from .logic import MAX_IMAGES, build_grid, scrape_week
+from .logic import (
+    MAX_IMAGES,
+    build_grid,
+    period_description,
+    period_label,
+    period_poll_label,
+    period_window_key,
+    scrape_week,
+)
 from plugins.misc.logic import prepare_banner
 from plugins.poll import db as poll_db
 from plugins.poll.extension import build_send_payload, set_poll_open
@@ -44,12 +61,10 @@ POST_CHANNEL_PROD = 327160579624009729
 POST_CHANNEL_DEV = 460208165070307328
 
 # poll copy + the voting-opened announcement (role ping + week header)
-POLL_TITLE = "#just-cirno Voting W{week_no}"
+POLL_TITLE = "#just-cirno Voting {label}"
 POLL_DESC = "Which image best represents last week?"
 VOTE_ROLE_ID = 325859646512431104
-MESSAGE_OPEN = (
-    "<@&{role_id}> Week {week_no} of #just-cirno voting is now open!"
-)
+MESSAGE_OPEN = "<@&{role_id}> {label} of #just-cirno voting is now open!"
 
 # grid geometry for the weekly board post
 GRID_COLUMNS = 5
@@ -61,10 +76,22 @@ ITEMS_PER_VOTE = 20
 # settings key recording which week was already run (the claim guard)
 DONE_KEY = "board.weekly.done"
 
+# automatic-run controls: whether the cadence fires, how many whole weeks
+# each fire gathers by default (1 = the previous week), and an optional
+# one-shot lookback for the next automatic fire only
+ENABLED_KEY = "board.weekly.enabled"
+WEEKS_KEY = "board.weekly.weeks"
+ONCE_WEEKS_KEY = "board.weekly.once_weeks"
+DEFAULT_LOOKBACK_WEEKS = 1
+MAX_LOOKBACK_WEEKS = 52
+
+# Sunday 00:00 UTC — re-armed by on_board_weekly_due and on_load
+CADENCE = At(weekday=(6,), time="00:00")
+
 # the Monday-00:00 close task (payload: pid, cid, start, retry)
 CLOSE_TAG = "board_weekly_close"
-WINNER_MSG = "# Week {week_no} of just-cirno voting — winner:\n{msg_url}"
-NO_VOTES_MSG = "# Week {week_no} of just-cirno voting — no votes!"
+WINNER_MSG = "# {label} of just-cirno voting — winner:\n{msg_url}"
+NO_VOTES_MSG = "# {label} of just-cirno voting — no votes!"
 
 
 def _max_vote(items: int) -> int:
@@ -93,6 +120,119 @@ class WeeklyResult:
     week_label: str = ""
     scraped: int = 0
     poll_id: int | None = None
+
+
+async def is_weekly_enabled(bot: CazzuBot) -> bool:
+    """Whether automatic weekly runs are active (default: enabled)."""
+    return bool(await bot.settings.get(ENABLED_KEY, True))
+
+
+async def weekly_lookback_weeks(bot: CazzuBot) -> int:
+    """How many whole weeks an automatic run gathers (clamped 1..52)."""
+    raw = await bot.settings.get(WEEKS_KEY, DEFAULT_LOOKBACK_WEEKS)
+    try:
+        weeks = int(raw)
+    except TypeError, ValueError:
+        weeks = DEFAULT_LOOKBACK_WEEKS
+    return min(max(weeks, 1), MAX_LOOKBACK_WEEKS)
+
+
+async def set_weekly_lookback_weeks(bot: CazzuBot, weeks: int) -> None:
+    """Persist the automatic-run lookback window."""
+    if not 1 <= weeks <= MAX_LOOKBACK_WEEKS:
+        raise UserInputError(
+            f"weeks must be between 1 and {MAX_LOOKBACK_WEEKS}"
+        )
+    await bot.settings.set(WEEKS_KEY, weeks)
+
+
+async def once_weekly_lookback_weeks(bot: CazzuBot) -> int | None:
+    """The one-shot lookback for the next automatic fire, if armed."""
+    raw = await bot.settings.get(ONCE_WEEKS_KEY)
+    if raw is None:
+        return None
+    try:
+        weeks = int(raw)
+    except TypeError, ValueError:
+        return None
+    if not 1 <= weeks <= MAX_LOOKBACK_WEEKS:
+        return None
+    return weeks
+
+
+async def set_once_weekly_lookback_weeks(
+    bot: CazzuBot, weeks: int | None
+) -> None:
+    """Arm (or clear with None) the one-shot automatic lookback."""
+    if weeks is None:
+        await bot.settings.delete(ONCE_WEEKS_KEY)
+        return
+    if not 1 <= weeks <= MAX_LOOKBACK_WEEKS:
+        raise UserInputError(
+            f"once_weeks must be between 1 and {MAX_LOOKBACK_WEEKS}"
+        )
+    await bot.settings.set(ONCE_WEEKS_KEY, weeks)
+
+
+async def set_weekly_enabled(bot: CazzuBot, enabled: bool) -> None:
+    """Persist the automatic-run switch and sync the scheduled row.
+
+    Disabling removes any pending ``board_weekly`` row (including an
+    overdue one), so a boot or tick cannot still fire it; enabling arms
+    the next Sunday occurrence fresh.
+    """
+    await bot.settings.set(ENABLED_KEY, enabled)
+    if enabled:
+        await bot.scheduler.arm("board_weekly", CADENCE)
+    else:
+        await bot.scheduler.drop_tag("board_weekly")
+
+
+def _run_lock(bot: CazzuBot) -> asyncio.Lock:
+    """The per-bot single-flight lock for weekly runs."""
+    lock = getattr(bot, "_board_weekly_run_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        setattr(bot, "_board_weekly_run_lock", lock)
+    return lock
+
+
+async def _resolve_window(
+    bot: CazzuBot,
+    now: pendulum.DateTime,
+    *,
+    start: pendulum.DateTime | None,
+    end: pendulum.DateTime | None,
+    weeks: int | None,
+) -> tuple[int, int, pendulum.DateTime, pendulum.DateTime]:
+    """(scrape_channel, post_channel, window_start, window_end).
+
+    An explicit [start, end) range wins; otherwise the guild side picks
+    the production week-ending boundary or the development current week,
+    and ``weeks`` (or the persisted default) widens it backwards.
+    """
+    scrape_channel, post_channel, current_week = weekly_targets(
+        bot.config.guild_kind
+    )
+    if (start is None) != (end is None):
+        raise UserInputError("start and end must be given together")
+    if start is not None and end is not None:
+        if weeks is not None:
+            raise UserInputError("use either weeks or start/end, not both")
+        if end <= start:
+            raise UserInputError("end must be after start")
+        return scrape_channel, post_channel, start, end
+    count = (
+        weeks if weeks is not None else await weekly_lookback_weeks(bot)
+    )
+    if not 1 <= count <= MAX_LOOKBACK_WEEKS:
+        raise UserInputError(
+            f"weeks must be between 1 and {MAX_LOOKBACK_WEEKS}"
+        )
+    base = utils.week_start(now)
+    window_end = base.add(days=7) if current_week else base
+    window_start = window_end.subtract(days=7 * count)
+    return scrape_channel, post_channel, window_start, window_end
 
 
 async def _download_url(url: str) -> bytes:
@@ -138,26 +278,56 @@ async def _winner_image(bot: CazzuBot, winner: board_db.BoardRow) -> bytes:
 
 
 async def run_weekly(
-    bot: CazzuBot, *, force: bool = False
+    bot: CazzuBot,
+    *,
+    force: bool = False,
+    start: pendulum.DateTime | None = None,
+    end: pendulum.DateTime | None = None,
+    weeks: int | None = None,
 ) -> WeeklyResult:
     """The full weekly flow: targets → guard → scrape → claim → select →
     poll → one combined message (announcement + grid + poll embed/button).
 
     Re-arming the scheduler cadence is the scheduler handler's job, not
     this function's. ``force=True`` bypasses the done-guard so weeks can
-    be re-run (the manual ``/board weekly`` test command).
+    be re-run (the manual ``/board weekly`` test command). ``start``/``end``
+    override the gathering window (half-open UTC); ``weeks`` widens the
+    default window backwards. A run already in flight aborts instead of
+    posting a duplicate poll/ping.
     """
+    lock = _run_lock(bot)
+    if lock.locked():
+        _log.info(
+            "weekly run requested while another is in flight; skipping"
+        )
+        return WeeklyResult(
+            aborted=True, reason="weekly flow already running"
+        )
+    async with lock:
+        return await _run_weekly(
+            bot, force=force, start=start, end=end, weeks=weeks
+        )
+
+
+async def _run_weekly(
+    bot: CazzuBot,
+    *,
+    force: bool,
+    start: pendulum.DateTime | None,
+    end: pendulum.DateTime | None,
+    weeks: int | None,
+) -> WeeklyResult:
+    """The locked body of :func:`run_weekly`."""
     now = pendulum.now("UTC")
-    scrape_channel, post_channel, current_week = weekly_targets(
-        bot.config.guild_kind
-    )
-    start = utils.week_start(now)
-    if not current_week:
-        start = start.subtract(days=7)
-    end = start.add(days=7)
-    week_no, year = utils.week_number(start)
-    week_label = f"{year}-W{week_no:02}"
-    day = start.format("YYYY-MM-DD")
+    (
+        scrape_channel,
+        post_channel,
+        window_start,
+        window_end,
+    ) = await _resolve_window(bot, now, start=start, end=end, weeks=weeks)
+    week_label = period_window_key(window_start, window_end)
+    label = period_label(window_start, window_end)
+    day = window_start.format("YYYY-MM-DD")
 
     if not force:
         done = await bot.settings.get(DONE_KEY, "")
@@ -179,14 +349,14 @@ async def run_weekly(
         bot.db,
         bot.config.guild_id,
         scrape_channel,
-        start,
-        end,
+        window_start,
+        window_end,
         download=_download_url,
     )
     rows = await board_db.get_week_images(
         bot.db,
-        start.isoformat(),
-        end.isoformat(),
+        window_start.isoformat(),
+        window_end.isoformat(),
         scrape_channel,
     )
     # curation: excluded messages (reaction toggle) never make the board
@@ -215,15 +385,13 @@ async def run_weekly(
     # one combined message: the role-ping announcement + grid header/links
     # in the content, the grid as the attachment, the poll embed + vote
     # button as the embed/component
-    announcement = MESSAGE_OPEN.format(
-        role_id=VOTE_ROLE_ID, week_no=week_no
-    )
+    announcement = MESSAGE_OPEN.format(role_id=VOTE_ROLE_ID, label=label)
     try:
         grid = await build_grid(
             bot.db,
             rows,
             download=_download_url,
-            week=week_no,
+            label=label,
             columns=GRID_COLUMNS,
             cell_size=GRID_CELL_SIZE,
             header_prefix=announcement + "\n",
@@ -238,7 +406,12 @@ async def run_weekly(
     # numbered grid
     n = len(grid.survivors)
     pid = await poll_db.add_poll(
-        bot.db, POLL_TITLE.format(week_no=week_no), POLL_DESC, _max_vote(n)
+        bot.db,
+        POLL_TITLE.format(
+            label=period_poll_label(window_start, window_end)
+        ),
+        period_description(window_start, window_end),
+        _max_vote(n),
     )
     if pid is None:
         raise RuntimeError("poll registration returned no id")
@@ -275,13 +448,19 @@ async def run_weekly(
     # auto-close 24h after the open (Monday 00:00 UTC for a Sunday open);
     # the payload freezes the posted row ids so the close-time winner
     # resolution reads the IDENTICAL scoped list (sampling excluded)
+    # and the source channel/window so a generic range resolves the same
+    # rows. Only the newest flow keeps a close task: a force re-run
+    # supersedes a still-pending close from the poll it replaced.
+    await bot.scheduler.drop_tag(CLOSE_TAG)
     await bot.scheduler.add(
         CLOSE_TAG,
         now.add(days=1),
         {
             "pid": pid,
             "cid": post_channel,
-            "start": start.isoformat(),
+            "start": window_start.isoformat(),
+            "end": window_end.isoformat(),
+            "scrape": scrape_channel,
             "retry": True,
             "ids": [r.id for r in grid.survivors],
         },
@@ -305,13 +484,55 @@ async def on_board_weekly_close(
     start = pendulum.parse(str(payload["start"]))
     if not isinstance(start, pendulum.DateTime):
         raise UserInputError("invalid week start in close payload")
+    raw_end = payload.get("end")
+    if raw_end is None:
+        end = start.add(days=7)
+    else:
+        parsed_end = pendulum.parse(str(raw_end))
+        if not isinstance(parsed_end, pendulum.DateTime):
+            raise UserInputError("invalid window end in close payload")
+        end = parsed_end
+    scrape_raw = payload.get("scrape")
+    scrape_channel = (
+        int(str(scrape_raw))
+        if scrape_raw is not None
+        else weekly_targets(bot.config.guild_kind)[0]
+    )
     raw_ids = payload.get("ids")
     ids = [int(x) for x in raw_ids] if isinstance(raw_ids, list) else None
+
+    # a deleted poll (row removed, or its message gone) has nothing left to
+    # close or announce; the leftover scheduler row must not post a ghost
+    # result (a force re-run also drops this row when it schedules its own)
+    poll_row = await poll_db.get_poll(bot.db, pid)
+    if poll_row is None:
+        _log.info(
+            "board_weekly_close: poll #%d no longer exists; skipping", pid
+        )
+        return
+    if poll_row.mid is not None and poll_row.cid is not None:
+        try:
+            await bot.rest.fetch_message(poll_row.cid, poll_row.mid)
+        except hikari.NotFoundError:
+            _log.info(
+                "board_weekly_close: poll #%d message was deleted; skipping",
+                pid,
+            )
+            await poll_db.set_open(bot.db, pid, False)
+            return
 
     err = await set_poll_open(bot, pid, open=False)
     if err:
         _log.warning("board_weekly_close: %s", err)
-    await _announce_winner(bot, pid, cid, start, ids=ids)
+    await _announce_winner(
+        bot,
+        pid,
+        cid,
+        start,
+        end,
+        ids=ids,
+        scrape_channel=scrape_channel,
+    )
 
 
 async def _announce_winner(
@@ -319,8 +540,10 @@ async def _announce_winner(
     pid: int,
     cid: int,
     start: pendulum.DateTime,
+    end: pendulum.DateTime,
     *,
     ids: list[int] | None = None,
+    scrape_channel: int | None = None,
 ) -> None:
     """The highest-voted grid cell → guild banner + winner message.
 
@@ -335,12 +558,12 @@ async def _announce_winner(
     url minted at close time, never the week-old signed one (see
     ``_winner_image``).
     """
-    week_no = utils.week_number(start)[0]
+    label = period_label(start, end)
     results = await poll_db.get_results(bot.db, pid)
     if not results:
         _log.info("board_weekly_close: poll #%d had no votes", pid)
         await bot.rest.create_message(
-            cid, content=NO_VOTES_MSG.format(week_no=week_no)
+            cid, content=NO_VOTES_MSG.format(label=label)
         )
         return
 
@@ -350,8 +573,10 @@ async def _announce_winner(
     rows = await board_db.get_week_images(
         bot.db,
         start.isoformat(),
-        start.add(days=7).isoformat(),
-        weekly_targets(bot.config.guild_kind)[0],
+        end.isoformat(),
+        scrape_channel
+        if scrape_channel is not None
+        else weekly_targets(bot.config.guild_kind)[0],
     )
     rows = await board_db.drop_excluded(bot.db, rows)
     index = results[0].iid - 1  # ORDER BY count DESC
@@ -397,5 +622,5 @@ async def _announce_winner(
         )
     await bot.rest.create_message(
         cid,
-        content=WINNER_MSG.format(week_no=week_no, msg_url=winner.msg_url),
+        content=WINNER_MSG.format(label=label, msg_url=winner.msg_url),
     )

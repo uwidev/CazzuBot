@@ -28,6 +28,7 @@ import pendulum
 from PIL import Image
 
 from core.db import Database
+from core.errors import UserInputError
 
 from .db import BoardRow, add_image, delete_image, has_sha_in_week
 from .stitcher import ImageGridStitcher
@@ -67,6 +68,124 @@ class GridResult:
     pages: list[GridPage]
     survivors: list[BoardRow]
     pruned: int
+
+
+def _aligned_week_count(
+    start: pendulum.DateTime, end: pendulum.DateTime
+) -> int | None:
+    """Whole Sunday-start weeks in [start, end), or None if unaligned."""
+    if start.day_of_week != pendulum.SUNDAY:
+        return None
+    if (start.hour, start.minute, start.second, start.microsecond) != (
+        0,
+        0,
+        0,
+        0,
+    ):
+        return None
+    seconds = (end - start).total_seconds()
+    week_seconds = 7 * 24 * 60 * 60
+    if seconds <= 0 or seconds % week_seconds != 0:
+        return None
+    return int(seconds // week_seconds)
+
+
+def _week_of_sunday(sunday: pendulum.DateTime) -> tuple[int, int]:
+    """(week number, week year) for a Sunday-start week."""
+    iso = sunday.isocalendar()
+    return int(iso[1]), int(iso[0])
+
+
+def period_phrase(start: pendulum.DateTime, end: pendulum.DateTime) -> str:
+    """Human phrase for a half-open [start, end) gathering window.
+
+    A single aligned week keeps the original ``week N`` wording; whole-week
+    ranges become ``weeks N–M``; any other date range renders its inclusive
+    calendar dates.
+    """
+    weeks = _aligned_week_count(start, end)
+    if weeks == 1:
+        return f"week {_week_of_sunday(start)[0]}"
+    if weeks is not None:
+        first_no, first_year = _week_of_sunday(start)
+        last_no, last_year = _week_of_sunday(end.subtract(days=7))
+        if first_year == last_year:
+            return f"weeks {first_no}–{last_no}"
+        return (
+            f"weeks {first_year}-W{first_no:02}–{last_year}-W{last_no:02}"
+        )
+    last_day = end.subtract(days=1)
+    return (
+        f"{start.format('YYYY-MM-DD')} to {last_day.format('YYYY-MM-DD')}"
+    )
+
+
+def period_label(start: pendulum.DateTime, end: pendulum.DateTime) -> str:
+    """Capitalized display label for a gathering window (grid header)."""
+    phrase = period_phrase(start, end)
+    return phrase[:1].upper() + phrase[1:]
+
+
+def period_poll_label(
+    start: pendulum.DateTime, end: pendulum.DateTime
+) -> str:
+    """Compact window label for the poll title (``W51`` / ``W50–51``)."""
+    weeks = _aligned_week_count(start, end)
+    if weeks == 1:
+        return f"W{_week_of_sunday(start)[0]}"
+    if weeks is not None:
+        first_no, first_year = _week_of_sunday(start)
+        last_no, last_year = _week_of_sunday(end.subtract(days=7))
+        if first_year == last_year:
+            return f"W{first_no}–{last_no}"
+        return f"{first_year}-W{first_no:02}–{last_year}-W{last_no:02}"
+    last_day = end.subtract(days=1)
+    return f"{start.format('YYYY-MM-DD')}..{last_day.format('YYYY-MM-DD')}"
+
+
+def period_description(
+    start: pendulum.DateTime, end: pendulum.DateTime
+) -> str:
+    """Poll description matched to the window length."""
+    weeks = _aligned_week_count(start, end)
+    if weeks == 1:
+        return "Which image best represents last week?"
+    if weeks is not None:
+        return f"Which image best represents the last {weeks} weeks?"
+    return f"Which image best represents {period_label(start, end)}?"
+
+
+def period_window_key(
+    start: pendulum.DateTime, end: pendulum.DateTime
+) -> str:
+    """Stable claim-guard id for a window (single weeks keep ``YYYY-Www``)."""
+    weeks = _aligned_week_count(start, end)
+    if weeks == 1:
+        week_no, year = _week_of_sunday(start)
+        return f"{year}-W{week_no:02}"
+    return f"{start.format('YYYY-MM-DD')}..{end.format('YYYY-MM-DD')}"
+
+
+def parse_date(text: str, *, name: str = "date") -> pendulum.DateTime:
+    """Parse a strict ``YYYY-MM-DD`` UTC date to 00:00."""
+    try:
+        parsed = pendulum.from_format(text.strip(), "YYYY-MM-DD", tz="UTC")
+    except Exception as err:
+        raise UserInputError(
+            f"{name} must be YYYY-MM-DD, got {text!r}"
+        ) from err
+    return parsed.start_of("day")
+
+
+def parse_date_range(
+    start_text: str, end_text: str
+) -> tuple[pendulum.DateTime, pendulum.DateTime]:
+    """Inclusive ``YYYY-MM-DD`` dates → half-open [start 00:00, end+1 00:00)."""
+    start = parse_date(start_text, name="start")
+    end = parse_date(end_text, name="end")
+    if end < start:
+        raise UserInputError("end must be on or after start")
+    return start, end.add(days=1)
 
 
 def build_post_pages(
@@ -174,7 +293,8 @@ async def build_grid(
     rows: list[BoardRow],
     *,
     download: Callable[[str], Awaitable[bytes]],
-    week: int,
+    week: int | None = None,
+    label: str | None = None,
     columns: int = 9,
     cell_size: int = 768,
     header_prefix: str = "",
@@ -190,12 +310,17 @@ async def build_grid(
     links (never truncated) come FIRST while the grid image(s) come LAST —
     callers append nothing after them.
 
-    ``week`` names the header ("Week N — …"); ``header_prefix`` is
-    prepended to it (e.g. the weekly voting-opened announcement) and rides
-    the first page only, so the weekly post opens with its role ping. Each
-    image is encoded under ``max_page_bytes`` (re-encode, then downscale);
-    an empty result means nothing survived the download.
+    ``week`` names the header ("Week N — …") when ``label`` is absent;
+    ``label`` / ``header_prefix`` are prepended (e.g. the weekly
+    voting-opened announcement) and ride the first page only, so the
+    weekly post opens with its role ping. Each image is encoded under
+    ``max_page_bytes`` (re-encode, then downscale); an empty result means
+    nothing survived the download.
     """
+    if label is None:
+        if week is None:
+            raise UserInputError("build_grid needs week or label")
+        label = f"Week {week}"
     paths: list[Path] = []
     survivors: list[BoardRow] = []
     pruned = 0
@@ -220,7 +345,7 @@ async def build_grid(
         # dropped. The FIRST image rides the LAST link page (the combined
         # post users know: text, then its attachment) whenever it fits;
         # extra images follow on their own messages.
-        header = f"{header_prefix}Week {week} — {len(survivors)} image(s)"
+        header = f"{header_prefix}{label} — {len(survivors)} image(s)"
         contents = build_post_pages(
             header,
             [row.msg_url for row in survivors],

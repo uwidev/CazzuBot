@@ -25,9 +25,15 @@ from plugins.board import (
 )
 from plugins.board import weekly
 from plugins.board import db as board_db
+from plugins.board.logic import (
+    period_label,
+    period_poll_label,
+    period_window_key,
+)
 from plugins.board.weekly import (
     CLOSE_TAG,
     DONE_KEY,
+    ENABLED_KEY,
     MESSAGE_OPEN,
     POLL_DESC,
     POLL_TITLE,
@@ -37,7 +43,12 @@ from plugins.board.weekly import (
     SCRAPE_CHANNEL_PROD,
     VOTE_ROLE_ID,
     _attachment_id,
+    once_weekly_lookback_weeks,
     run_weekly,
+    set_once_weekly_lookback_weeks,
+    set_weekly_enabled,
+    set_weekly_lookback_weeks,
+    weekly_lookback_weeks,
     weekly_targets,
 )
 from plugins.poll import db as poll_db
@@ -123,7 +134,11 @@ async def test_run_weekly_full_flow_dev(
 
     poll_row = await poll_db.get_poll(bot.db, result.poll_id)
     assert poll_row is not None
-    assert poll_row.title == POLL_TITLE.format(week_no=week_no)
+    assert poll_row.title == POLL_TITLE.format(
+        label=period_poll_label(
+            utils.week_start(now), utils.week_start(now).add(days=7)
+        )
+    )
     assert poll_row.description == POLL_DESC
     assert poll_row.max_vote == 1  # 3 // 20 + 1
     assert poll_row.open == 1
@@ -136,7 +151,7 @@ async def test_run_weekly_full_flow_dev(
     assert msg.embeds  # the poll embed
     content = msg.content
     assert content.startswith(
-        MESSAGE_OPEN.format(role_id=VOTE_ROLE_ID, week_no=week_no)
+        MESSAGE_OPEN.format(role_id=VOTE_ROLE_ID, label=f"Week {week_no}")
     )
     assert f"Week {week_no} — 3 image(s)" in content
     assert (
@@ -369,7 +384,7 @@ async def test_run_weekly_production_last_week_prod_channels(
     assert result.poll_id is not None
     poll_row = await poll_db.get_poll(bot.db, result.poll_id)
     assert poll_row is not None
-    assert poll_row.title == POLL_TITLE.format(week_no=week_no)
+    assert poll_row.title == POLL_TITLE.format(label=f"W{week_no}")
 
 
 # -- scheduler wiring --------------------------------------------------------
@@ -575,3 +590,263 @@ async def test_board_weekly_close_no_votes(
     assert rest.guild_edits == []  # no winner → no banner change
     last = rest.created[-1].content or ""
     assert "no votes" in last
+
+
+# -- generic windows, active control, stale tasks ---------------------------
+
+
+async def test_run_weekly_explicit_date_range_gathers_range(
+    seeded_bot: CazzuBot, monkeypatch
+) -> None:
+    """A start/end range replaces the week window (labels, scrape, poll)."""
+    monkeypatch.setattr(weekly, "_download_url", _fake_download_url)
+    bot = seeded_bot
+    rest = rest_of(bot)
+    start = pendulum.datetime(2025, 12, 1, tz="UTC")
+    end = pendulum.datetime(2025, 12, 11, tz="UTC")
+
+    for i, when in enumerate(
+        (start.add(hours=2), start.add(days=5), end.add(days=1)),
+        start=1,
+    ):
+        rest.messages[(SCRAPE_CHANNEL_DEV, i)] = FakeMessage(
+            id=i,
+            channel_id=SCRAPE_CHANNEL_DEV,
+            created_at=when,
+            attachments=[
+                FakeAttachment(
+                    id=i,
+                    filename=f"r{i}.png",
+                    url=f"https://example.com/range{i}.png",
+                )
+            ],
+        )
+
+    result = await run_weekly(bot, start=start, end=end)
+
+    assert not result.aborted
+    assert result.scraped == 2
+    assert result.week_label == period_window_key(start, end)
+    content = rest.created[0].content or ""
+    assert "2025-12-01 to 2025-12-10" in content
+    assert "2 image(s)" in content
+    assert result.poll_id is not None
+    poll_row = await poll_db.get_poll(bot.db, result.poll_id)
+    assert poll_row is not None
+    assert poll_row.title == POLL_TITLE.format(
+        label=period_poll_label(start, end)
+    )
+    assert "2025-12-01 to 2025-12-10" in poll_row.description
+    close = (await bot.scheduler.get(CLOSE_TAG))[0].payload
+    assert close["start"] == start.isoformat()
+    assert close["end"] == end.isoformat()
+
+
+async def test_run_weekly_lookback_weeks_gathers_multiple_weeks(
+    seeded_bot: CazzuBot, monkeypatch
+) -> None:
+    """production with weeks=2 gathers the two weeks before the boundary."""
+    monkeypatch.setattr(weekly, "_download_url", _fake_download_url)
+    bot = seeded_bot
+    bot.config = dataclasses.replace(bot.config, guild_kind="production")
+    boundary = utils.week_start(pendulum.now("UTC"))
+    rest = rest_of(bot)
+    mid = 1
+    for weeks_ago, count in ((1, 2), (2, 2), (3, 1)):
+        inside = boundary.subtract(days=7 * weeks_ago)
+        for i in range(count):
+            rest.messages[(SCRAPE_CHANNEL_PROD, mid)] = FakeMessage(
+                id=mid,
+                channel_id=SCRAPE_CHANNEL_PROD,
+                created_at=inside.add(hours=12 + i),
+                attachments=[
+                    FakeAttachment(
+                        id=mid,
+                        filename=f"m{mid}.png",
+                        url=f"https://example.com/m{mid}.png",
+                    )
+                ],
+            )
+            mid += 1
+    await set_weekly_lookback_weeks(bot, 2)
+    assert await weekly_lookback_weeks(bot) == 2
+
+    result = await run_weekly(bot)
+
+    assert not result.aborted
+    assert result.scraped == 4
+    start = boundary.subtract(days=14)
+    assert result.week_label == period_window_key(start, boundary)
+    content = rest.created[0].content or ""
+    assert period_label(start, boundary) in content
+    assert "4 image(s)" in content
+    assert result.poll_id is not None
+    poll_row = await poll_db.get_poll(bot.db, result.poll_id)
+    assert poll_row is not None
+    assert poll_row.title == POLL_TITLE.format(
+        label=period_poll_label(start, boundary)
+    )
+    assert poll_row.description == (
+        "Which image best represents the last 2 weeks?"
+    )
+
+
+async def test_once_weeks_is_one_shot_for_the_next_automatic_fire(
+    seeded_bot: CazzuBot, monkeypatch
+) -> None:
+    """An armed 2-week catch-up applies once, then weekly reverts to 1."""
+    monkeypatch.setattr(weekly, "_download_url", _fake_download_url)
+    bot = seeded_bot
+    bot.config = dataclasses.replace(bot.config, guild_kind="production")
+    boundary = utils.week_start(pendulum.now("UTC"))
+    rest = rest_of(bot)
+    mid = 1
+    for weeks_ago, count in ((1, 2), (2, 2)):
+        inside = boundary.subtract(days=7 * weeks_ago)
+        for i in range(count):
+            rest.messages[(SCRAPE_CHANNEL_PROD, mid)] = FakeMessage(
+                id=mid,
+                channel_id=SCRAPE_CHANNEL_PROD,
+                created_at=inside.add(hours=12 + i),
+                attachments=[
+                    FakeAttachment(
+                        id=mid,
+                        filename=f"n{mid}.png",
+                        url=f"https://example.com/n{mid}.png",
+                    )
+                ],
+            )
+            mid += 1
+    await set_weekly_lookback_weeks(bot, 1)
+    await set_once_weekly_lookback_weeks(bot, 2)
+    assert await once_weekly_lookback_weeks(bot) == 2
+
+    await on_board_weekly_due(bot, {})
+
+    assert await once_weekly_lookback_weeks(bot) is None
+    two_week_start = boundary.subtract(days=14)
+    assert await bot.settings.get(DONE_KEY) == period_window_key(
+        two_week_start, boundary
+    )
+    assert await bot.db.fetchval("SELECT COUNT(*) FROM poll_item") == 4
+
+    # the following fire uses the persistent single-week default again
+    await on_board_weekly_due(bot, {})
+    assert await bot.settings.get(DONE_KEY) == period_window_key(
+        boundary.subtract(days=7), boundary
+    )
+
+
+async def test_run_weekly_aborts_when_already_running(
+    seeded_bot: CazzuBot, monkeypatch
+) -> None:
+    """A manual run cannot stack on an in-flight run (no double ping)."""
+    monkeypatch.setattr(weekly, "_download_url", _fake_download_url)
+    bot = seeded_bot
+    _seed_week(bot, channel_id=SCRAPE_CHANNEL_DEV, week=0, count=2)
+
+    async with weekly._run_lock(bot):
+        result = await run_weekly(bot, force=True)
+
+    assert result.aborted
+    assert "already running" in result.reason
+    assert rest_of(bot).created == []
+    assert await bot.db.fetchval("SELECT COUNT(*) FROM poll") == 0
+
+
+async def test_force_rerun_supersedes_pending_close_task(
+    seeded_bot: CazzuBot, monkeypatch
+) -> None:
+    """Only one close task exists; a force rerun replaces the old poll's."""
+    monkeypatch.setattr(weekly, "_download_url", _fake_download_url)
+    bot = seeded_bot
+    _seed_week(bot, channel_id=SCRAPE_CHANNEL_DEV, week=0, count=2)
+
+    first = await run_weekly(bot)
+    second = await run_weekly(bot, force=True)
+
+    assert first.poll_id != second.poll_id
+    tasks = await bot.scheduler.get(CLOSE_TAG)
+    assert len(tasks) == 1
+    assert tasks[0].payload["pid"] == second.poll_id
+
+
+async def test_board_weekly_close_deleted_poll_posts_nothing(
+    seeded_bot: CazzuBot, monkeypatch
+) -> None:
+    """A poll row deleted after posting must not leave a ghost close ping."""
+    monkeypatch.setattr(weekly, "_download_url", _fake_download_url)
+    bot = seeded_bot
+    _seed_week(bot, channel_id=SCRAPE_CHANNEL_DEV, week=0, count=2)
+    result = await run_weekly(bot)
+    assert result.poll_id is not None
+    tasks = await bot.scheduler.get(CLOSE_TAG)
+    assert len(tasks) == 1
+    await bot.db.execute("DELETE FROM poll WHERE id = ?", result.poll_id)
+    rest = rest_of(bot)
+    rest.created.clear()
+
+    await on_board_weekly_close(bot, tasks[0].payload)
+
+    assert rest.created == []
+    assert rest.guild_edits == []
+
+
+async def test_board_weekly_close_deleted_poll_message_posts_nothing(
+    seeded_bot: CazzuBot, monkeypatch
+) -> None:
+    """Deleting the poll message in Discord cancels its pending close."""
+    monkeypatch.setattr(weekly, "_download_url", _fake_download_url)
+    bot = seeded_bot
+    _seed_week(bot, channel_id=SCRAPE_CHANNEL_DEV, week=0, count=2)
+    result = await run_weekly(bot)
+    assert result.poll_id is not None
+    poll_row = await poll_db.get_poll(bot.db, result.poll_id)
+    assert poll_row is not None and poll_row.mid is not None
+    tasks = await bot.scheduler.get(CLOSE_TAG)
+    rest = rest_of(bot)
+    rest.messages.pop((POST_CHANNEL_DEV, poll_row.mid))
+    rest.created.clear()
+
+    await on_board_weekly_close(bot, tasks[0].payload)
+
+    assert rest.created == []
+    assert rest.guild_edits == []
+    closed = await poll_db.get_poll(bot.db, result.poll_id)
+    assert closed is not None and closed.open == 0
+
+
+async def test_disable_drops_schedule_and_handler_skips(
+    seeded_bot: CazzuBot, monkeypatch
+) -> None:
+    """Disabling removes the pending row; the due handler neither runs nor
+    re-arms. Enabling arms the next Sunday occurrence again."""
+    monkeypatch.setattr(weekly, "_download_url", _fake_download_url)
+    bot = seeded_bot
+    await bot.scheduler.arm("board_weekly", CADENCE)
+
+    await set_weekly_enabled(bot, False)
+
+    assert await bot.scheduler.get("board_weekly") == []
+    await on_board_weekly_due(bot, {})
+    assert rest_of(bot).created == []
+    assert await bot.scheduler.get("board_weekly") == []
+
+    await set_weekly_enabled(bot, True)
+    rows = await bot.scheduler.get("board_weekly")
+    assert len(rows) == 1
+    assert rows[0].run_at > pendulum.now("UTC")
+
+
+async def test_board_on_load_respects_disabled_setting(
+    bot: CazzuBot,
+) -> None:
+    """A disabled flow drops any leftover row instead of arming at boot."""
+    await bot.settings.set(ENABLED_KEY, False)
+    await bot.scheduler.add(
+        "board_weekly", pendulum.now("UTC").add(days=2)
+    )
+
+    await BoardPlugin().on_load(bot)
+
+    assert await bot.scheduler.get("board_weekly") == []

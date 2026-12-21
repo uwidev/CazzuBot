@@ -1,4 +1,4 @@
-"""Board plugin extension — scrape a week's images, post a numbered grid.
+"""Board plugin extension — scrape images, post a numbered grid.
 
 Core board flow (v1's ``board scrape`` plus the stitching half that was
 TODO in v1): ``/board scrape`` walks a week's message history and records
@@ -10,26 +10,43 @@ numbered grid, and posts the grid with per-image message links in the
 message content (text renders above the attachment). The weekly
 automation (``board_weekly`` scheduler tag, see ``weekly.py``) runs the
 scrape → poll → grid flow every Sunday 00:00 UTC; ``/board weekly``
-triggers it manually for testing. A winner banner (voted best image) is
+triggers it manually for testing. Both accept a strict ``start``/``end``
+date range (inclusive UTC days) instead of a named week, and
+``/board auto`` shows or changes whether the automatic run is active and
+how many whole weeks it gathers. A winner banner (voted best image) is
 announced by the weekly flow when the poll closes.
 """
 
 import logging
-from typing import cast
 
 import hikari
 import lightbulb
 import pendulum
-from lightbulb.prefab import checks as prefab_checks
 
 from core import utils
-from core.bot import CazzuBot
 from core.errors import UserInputError
-from core.window import command_window, window_error
+from core.window import command_window, window_error, window_success
 
 from . import db
-from .logic import MAX_IMAGES, build_grid, scrape_week
-from .weekly import run_weekly
+from .logic import (
+    MAX_IMAGES,
+    build_grid,
+    parse_date_range,
+    period_label,
+    period_phrase,
+    scrape_week,
+)
+from .weekly import (
+    CLOSE_TAG,
+    MAX_LOOKBACK_WEEKS,
+    is_weekly_enabled,
+    once_weekly_lookback_weeks,
+    run_weekly,
+    set_once_weekly_lookback_weeks,
+    set_weekly_enabled,
+    set_weekly_lookback_weeks,
+    weekly_lookback_weeks,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -52,7 +69,7 @@ board = lightbulb.Group(
 class Scrape(
     lightbulb.SlashCommand,
     name="scrape",
-    description="Scrape this week's image attachments from a channel.",
+    description="Scrape image attachments from a channel (week or range).",
     hooks=[utils.OWNER_ONLY],
 ):
     channel = lightbulb.channel(
@@ -68,24 +85,41 @@ class Scrape(
         min_value=1,
         max_value=53,
     )
+    start = lightbulb.string(
+        "start",
+        "First day to gather (YYYY-MM-DD, UTC, inclusive)",
+        default=None,
+    )
+    end = lightbulb.string(
+        "end",
+        "Last day to gather (YYYY-MM-DD, UTC, inclusive)",
+        default=None,
+    )
 
     @lightbulb.invoke
     async def invoke(self, ctx: lightbulb.Context) -> None:
         bot = utils.bot_from(ctx)
         now = pendulum.now("UTC")
-        if self.week is None:
+        if (self.start is None) != (self.end is None):
+            raise UserInputError("start and end must be given together")
+        if self.start is not None and self.week is not None:
+            raise UserInputError("use either week or start/end, not both")
+        if self.start is not None and self.end is not None:
+            start, end = parse_date_range(self.start, self.end)
+        elif self.week is None:
             start = utils.week_start(now).subtract(days=7)  # last week
+            end = start.add(days=7)
         else:
             start = utils.week_start_of(now.year, self.week)
-        end = start.add(days=7)
-        week_no = utils.week_number(start)[0]
+            end = start.add(days=7)
+        span = period_phrase(start, end)
         cid = (
             self.channel.id if self.channel is not None else ctx.channel_id
         )
         guild_id = bot.config.guild_id
 
         async with command_window(ctx) as window:
-            window.info(f"Scraping <#{cid}> for week {week_no}...")
+            window.info(f"Scraping <#{cid}> for {span}...")
             await window.flush()  # ack before the long history walk
 
             result = await scrape_week(
@@ -110,7 +144,7 @@ class Scrape(
             window.success(
                 "Scraped "
                 f"{result.scraped} new image(s) from <#{cid}> for "
-                f"week {week_no}."
+                f"{span}."
             )
 
 
@@ -118,7 +152,7 @@ class Scrape(
 class Post(
     lightbulb.SlashCommand,
     name="post",
-    description="Stitch the scraped week into a numbered grid and post it.",
+    description="Stitch a scraped week or range into a numbered grid.",
     hooks=[utils.OWNER_ONLY],
 ):
     columns = lightbulb.integer(
@@ -142,6 +176,16 @@ class Post(
         min_value=1,
         max_value=53,
     )
+    start = lightbulb.string(
+        "start",
+        "First day to gather (YYYY-MM-DD, UTC, inclusive)",
+        default=None,
+    )
+    end = lightbulb.string(
+        "end",
+        "Last day to gather (YYYY-MM-DD, UTC, inclusive)",
+        default=None,
+    )
     channel = lightbulb.channel(
         "channel",
         "Channel to post (default: newest scraped row's channel)",
@@ -153,30 +197,42 @@ class Post(
     async def invoke(self, ctx: lightbulb.Context) -> None:
         bot = utils.bot_from(ctx)
         now = pendulum.now("UTC")
+        if (self.start is None) != (self.end is None):
+            raise UserInputError("start and end must be given together")
+        if self.start is not None and self.week is not None:
+            raise UserInputError("use either week or start/end, not both")
         # the read scope is a single week × channel — the board never
         # aggregates. Default (the "pointer"): the newest scraped row's
-        # week + channel; both are overridable (week, channel).
+        # week + channel; both are overridable (week/start+end, channel).
         latest = await db.latest_row(bot.db)
-        if self.week is None:
-            if latest is None:
-                await window_error(
-                    ctx, "Nothing scraped yet — run /board scrape first."
-                )
-                return
-            latest_dt = pendulum.parse(latest.ts)
-            if not isinstance(latest_dt, pendulum.DateTime):
-                raise UserInputError("invalid timestamp in board table")
-            week_no, year = utils.week_number(latest_dt)
+        if self.start is not None and self.end is not None:
+            start, end = parse_date_range(self.start, self.end)
         else:
-            week_no, year = self.week, now.year
+            if self.week is None:
+                if latest is None:
+                    await window_error(
+                        ctx,
+                        "Nothing scraped yet — run /board scrape first.",
+                    )
+                    return
+                latest_dt = pendulum.parse(latest.ts)
+                if not isinstance(latest_dt, pendulum.DateTime):
+                    raise UserInputError(
+                        "invalid timestamp in board table"
+                    )
+                week_no, year = utils.week_number(latest_dt)
+            else:
+                week_no, year = self.week, now.year
+            start = utils.week_start_of(year, week_no)
+            end = start.add(days=7)
+        span = period_phrase(start, end)
+        window_label = period_label(start, end)
+        day = start.format("YYYY-MM-DD")
         channel_id = (
             self.channel.id
             if self.channel is not None
             else (latest.channel_id if latest is not None else 0)
         )
-        start = utils.week_start_of(year, week_no)
-        end = start.add(days=7)
-        day = start.format("YYYY-MM-DD")
 
         async with command_window(ctx) as window:
             rows = await db.get_week_images(
@@ -184,7 +240,7 @@ class Post(
             )
             rows = await db.drop_excluded(bot.db, rows)
             window.info(
-                f"Stitching {len(rows)} image(s) for week {week_no} of "
+                f"Stitching {len(rows)} image(s) for {span} of "
                 f"<#{channel_id}>..."
             )
             await window.flush()  # ack before downloads + CPU-bound stitch
@@ -198,7 +254,7 @@ class Post(
                     bot.db,
                     selected,
                     download=_download_url,
-                    week=week_no,
+                    label=window_label,
                     columns=self.columns,
                     cell_size=self.cell_size,
                 )
@@ -238,13 +294,47 @@ class Weekly(
     description="Run the weekly board scrape + poll flow now (testing).",
     hooks=[utils.OWNER_ONLY],
 ):
+    start = lightbulb.string(
+        "start",
+        "First day to gather (YYYY-MM-DD, UTC, inclusive)",
+        default=None,
+    )
+    end = lightbulb.string(
+        "end",
+        "Last day to gather (YYYY-MM-DD, UTC, inclusive)",
+        default=None,
+    )
+    weeks = lightbulb.integer(
+        "weeks",
+        "Whole weeks back to gather (default: schedule setting)",
+        default=None,
+        min_value=1,
+        max_value=MAX_LOOKBACK_WEEKS,
+    )
+
     @lightbulb.invoke
     async def invoke(self, ctx: lightbulb.Context) -> None:
         bot = utils.bot_from(ctx)
+        if (self.start is None) != (self.end is None):
+            raise UserInputError("start and end must be given together")
+        if self.start is not None and self.weeks is not None:
+            raise UserInputError("use either weeks or start/end, not both")
+        window_start: pendulum.DateTime | None = None
+        window_end: pendulum.DateTime | None = None
+        if self.start is not None and self.end is not None:
+            window_start, window_end = parse_date_range(
+                self.start, self.end
+            )
         async with command_window(ctx) as window:
             window.info("Running weekly board flow...")
             await window.flush()  # ack before the long scrape
-            result = await run_weekly(bot, force=True)
+            result = await run_weekly(
+                bot,
+                force=True,
+                start=window_start,
+                end=window_end,
+                weeks=self.weeks,
+            )
             if result.aborted:
                 window.error(result.reason)
                 return
@@ -252,6 +342,66 @@ class Weekly(
                 f"Weekly board done: {result.week_label} · "
                 f"{result.scraped} image(s) · poll ID#{result.poll_id}"
             )
+
+
+@board.register
+class Auto(
+    lightbulb.SlashCommand,
+    name="auto",
+    description="Show or change the automatic weekly board schedule.",
+    hooks=[utils.OWNER_ONLY],
+):
+    """Show status or toggle the automatic run and its lookback window."""
+
+    enabled = lightbulb.boolean(
+        "enabled",
+        "Whether the weekly board runs automatically",
+        default=None,
+    )
+    weeks = lightbulb.integer(
+        "weeks",
+        "Whole weeks each automatic run gathers (1-52)",
+        default=None,
+        min_value=1,
+        max_value=MAX_LOOKBACK_WEEKS,
+    )
+    once_weeks = lightbulb.integer(
+        "once_weeks",
+        "Weeks for one automatic run only, then cleared (1-52)",
+        default=None,
+        min_value=1,
+        max_value=MAX_LOOKBACK_WEEKS,
+    )
+
+    @lightbulb.invoke
+    async def invoke(self, ctx: lightbulb.Context) -> None:
+        """Apply enabled/weeks changes, then report the schedule state."""
+        bot = utils.bot_from(ctx)
+        if self.enabled is not None:
+            await set_weekly_enabled(bot, self.enabled)
+        if self.weeks is not None:
+            await set_weekly_lookback_weeks(bot, self.weeks)
+        if self.once_weeks is not None:
+            await set_once_weekly_lookback_weeks(bot, self.once_weeks)
+        enabled = await is_weekly_enabled(bot)
+        weeks = await weekly_lookback_weeks(bot)
+        once = await once_weekly_lookback_weeks(bot)
+        tasks = await bot.scheduler.get("board_weekly")
+        closes = await bot.scheduler.get(CLOSE_TAG)
+        parts = [
+            f"Automatic weekly board is {'on' if enabled else 'off'}",
+            f"gathering {weeks} week(s) per run",
+        ]
+        if once is not None:
+            parts.append(f"one-time catch-up on next run: {once} week(s)")
+        if tasks:
+            nxt = min(task.run_at for task in tasks)
+            parts.append(f"next run {nxt.format('YYYY-MM-DD HH:mm')} UTC")
+        elif not enabled:
+            parts.append("scheduled run removed")
+        if closes:
+            parts.append(f"{len(closes)} poll close task(s) pending")
+        await window_success(ctx, " · ".join(parts))
 
 
 loader.command(board)
