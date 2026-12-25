@@ -22,7 +22,6 @@ from plugins.welcome.extension import (
     SetMessage,
     SetMode,
     SetRole,
-    on_member_join,
     on_member_update,
 )
 from tests.fakes import (
@@ -32,7 +31,6 @@ from tests.fakes import (
     FakeContext,
     FakeGuild,
     FakeMember,
-    FakeMemberCreateEvent,
     FakeMemberUpdateEvent,
     FakeRole,
     invoke_command,
@@ -88,21 +86,6 @@ async def _fire(
     )
 
 
-async def _fire_join(
-    seeded_bot: CazzuBot,
-    member: FakeMember,
-    fake_cache: FakeCache,
-) -> None:
-    fake_cache.add_member(member)
-    await on_member_join(
-        FakeMemberCreateEvent(
-            member=member,
-            guild_id=2,
-            app=seeded_bot,
-        )
-    )
-
-
 async def test_pending_mode_welcomes_and_adds_role(
     seeded_bot: CazzuBot,
     fake_guild: FakeGuild,
@@ -126,85 +109,22 @@ async def test_pending_mode_welcomes_and_adds_role(
     assert rest_of(seeded_bot).added_roles == [(424242, role.id, None)]
 
 
-async def test_approved_join_welcomes_and_adds_role(
+async def test_non_pending_update_not_welcomed(
     seeded_bot: CazzuBot,
     fake_guild: FakeGuild,
     channel: FakeChannel,
     fake_cache: FakeCache,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Manual approval adds the member non-pending — no update event."""
-    role = FakeRole(id=300, name="Member")
-    fake_cache.add_role(role)
-    await _configure(seeded_bot, default_rid=role.id)
-    monkeypatch.setattr(welcome_ext, "last_welcomed_id", None)
-    member = _member(fake_guild, 424242, pending=False)
-
-    await _fire_join(seeded_bot, member, fake_cache)
-
-    assert channel.sent[-1]["content"] == "hi <@424242>"
-    assert rest_of(seeded_bot).added_roles == [(424242, role.id, None)]
-
-
-async def test_pending_join_is_not_welcomed(
-    seeded_bot: CazzuBot,
-    fake_guild: FakeGuild,
-    channel: FakeChannel,
-    fake_cache: FakeCache,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A join that still awaits screening/approval must not welcome yet."""
+    """A member already non-pending must still complete onboarding."""
     await _configure(seeded_bot)
     monkeypatch.setattr(welcome_ext, "last_welcomed_id", None)
-    member = _member(fake_guild, 424242, pending=True)
+    before = _member(fake_guild, 424242, pending=False)
+    after = _member(fake_guild, 424242, pending=False, roles=[])
 
-    await _fire_join(seeded_bot, member, fake_cache)
-
-    assert channel.sent == []
-
-
-async def test_join_then_update_welcomes_once(
-    seeded_bot: CazzuBot,
-    fake_guild: FakeGuild,
-    channel: FakeChannel,
-    fake_cache: FakeCache,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Approval may emit both events; the guard allows a single welcome."""
-    await _configure(seeded_bot)
-    monkeypatch.setattr(welcome_ext, "last_welcomed_id", None)
-    before = _member(fake_guild, 424242, pending=True)
-    after = _member(fake_guild, 424242, pending=False)
-
-    await _fire_join(seeded_bot, after, fake_cache)
     await _fire(seeded_bot, before, after, fake_cache)
 
-    assert len(channel.sent) == 1
-
-
-async def test_uncached_approval_update_welcomes(
-    seeded_bot: CazzuBot,
-    fake_guild: FakeGuild,
-    channel: FakeChannel,
-    fake_cache: FakeCache,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Approval may arrive as an update for a member the bot never cached."""
-    await _configure(seeded_bot)
-    monkeypatch.setattr(welcome_ext, "last_welcomed_id", None)
-    member = _member(fake_guild, 424242, pending=False)
-    fake_cache.add_member(member)
-
-    await on_member_update(
-        FakeMemberUpdateEvent(
-            member=member,
-            old_member=None,
-            guild_id=2,
-            app=seeded_bot,
-        )
-    )
-
-    assert len(channel.sent) == 1
+    assert channel.sent == []
 
 
 async def test_other_guild_member_update_ignored(

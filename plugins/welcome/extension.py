@@ -2,9 +2,8 @@
 
 Two modes:
 
-- ``pending``: welcome when the member passes the join gate — either a
-  brand-new member joins already non-pending (approved) or an existing
-  pending member's flag clears
+- ``pending``: welcome when the member completes onboarding (the
+  pending flag clears)
 - ``role``: welcome when the member gains the monitored role
 
 A ``last_welcomed_id`` guard prevents double welcomes (v1's hard-won fix).
@@ -56,21 +55,6 @@ async def on_member_update(event: hikari.MemberUpdateEvent) -> None:
         cast(CazzuBot, event.app),
         member,
         before=event.old_member or member,
-        joined=False,
-        before_unknown=event.old_member is None,
-    )
-
-
-@guild_listener(loader, hikari.MemberCreateEvent)
-async def on_member_join(event: hikari.MemberCreateEvent) -> None:
-    """Welcome a member who joins already past the join gate (approved)."""
-    member = event.member
-    await _maybe_welcome(
-        cast(CazzuBot, event.app),
-        member,
-        before=member,
-        joined=True,
-        before_unknown=False,
     )
 
 
@@ -79,8 +63,6 @@ async def _maybe_welcome(
     member: hikari.Member,
     *,
     before: hikari.Member,
-    joined: bool,
-    before_unknown: bool,
 ) -> None:
     """Read settings and send the welcome when the trigger matches."""
     global last_welcomed_id
@@ -118,8 +100,6 @@ async def _maybe_welcome(
             monitor_rid=monitor_rid,
             member_id=member.id,
             last_welcomed_id=last_welcomed_id,
-            joined=joined,
-            before_unknown=before_unknown,
         ):
             if mode is WelcomeModeEnum.PENDING:
                 last_welcomed_id = member.id  # race guard

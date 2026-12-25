@@ -16,8 +16,6 @@ def _decide(
     monitor_rid: int | None = None,
     member_id: int = 1,
     last_welcomed_id: int | None = None,
-    joined: bool = False,
-    before_unknown: bool = False,
 ) -> bool:
     return should_welcome(
         mode,
@@ -28,8 +26,6 @@ def _decide(
         monitor_rid=monitor_rid,
         member_id=member_id,
         last_welcomed_id=last_welcomed_id,
-        joined=joined,
-        before_unknown=before_unknown,
     )
 
 
@@ -49,37 +45,9 @@ def test_pending_mode_rules() -> None:
             WelcomeModeEnum.PENDING,
             before_pending=False,
             after_pending=False,
-            joined=True,
-        )
-        is True
-    )  # approved join, no pending phase
-    assert (
-        _decide(
-            WelcomeModeEnum.PENDING,
-            before_pending=True,
-            after_pending=True,
-            joined=True,
         )
         is False
-    )  # joined but still awaiting the gate
-    assert (
-        _decide(
-            WelcomeModeEnum.PENDING,
-            before_pending=False,
-            after_pending=False,
-            before_unknown=True,
-        )
-        is True
-    )  # uncached member first seen non-pending
-    assert (
-        _decide(
-            WelcomeModeEnum.PENDING,
-            before_pending=True,
-            after_pending=True,
-            before_unknown=True,
-        )
-        is False
-    )
+    )  # joining non-pending does not bypass onboarding
     assert _decide(WelcomeModeEnum.PENDING, last_welcomed_id=1) is False
 
 
