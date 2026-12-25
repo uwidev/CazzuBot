@@ -2,12 +2,15 @@
 
 Two modes:
 
-- ``pending``: welcome when the member's onboarding ``pending`` flag clears
+- ``pending``: welcome when the member passes the join gate — either a
+  brand-new member joins already non-pending (approved) or an existing
+  pending member's flag clears
 - ``role``: welcome when the member gains the monitored role
 
 A ``last_welcomed_id`` guard prevents double welcomes (v1's hard-won fix).
 """
 
+import asyncio
 import json
 import logging
 from typing import Any, cast
@@ -37,6 +40,7 @@ welcome = lightbulb.Group(
 welcome_set = welcome.subgroup("set", "Set welcome settings.")
 
 last_welcomed_id: int | None = None
+_welcome_lock = asyncio.Lock()
 
 
 def formatter(s: str, *, member: MemberSnapshot) -> str:
@@ -47,8 +51,39 @@ def formatter(s: str, *, member: MemberSnapshot) -> str:
 @guild_listener(loader, hikari.MemberUpdateEvent)
 async def on_member_update(event: hikari.MemberUpdateEvent) -> None:
     """Welcome said user when they finish verification."""
+    member = event.member
+    await _maybe_welcome(
+        cast(CazzuBot, event.app),
+        member,
+        before=event.old_member or member,
+        joined=False,
+        before_unknown=event.old_member is None,
+    )
+
+
+@guild_listener(loader, hikari.MemberCreateEvent)
+async def on_member_join(event: hikari.MemberCreateEvent) -> None:
+    """Welcome a member who joins already past the join gate (approved)."""
+    member = event.member
+    await _maybe_welcome(
+        cast(CazzuBot, event.app),
+        member,
+        before=member,
+        joined=True,
+        before_unknown=False,
+    )
+
+
+async def _maybe_welcome(
+    bot: CazzuBot,
+    member: hikari.Member,
+    *,
+    before: hikari.Member,
+    joined: bool,
+    before_unknown: bool,
+) -> None:
+    """Read settings and send the welcome when the trigger matches."""
     global last_welcomed_id
-    bot = cast(CazzuBot, event.app)
     enabled = await bot.settings.get("welcome.enabled", False)
     if not enabled:
         return
@@ -72,26 +107,27 @@ async def on_member_update(event: hikari.MemberUpdateEvent) -> None:
         return
 
     role = bot.cache.get_role(default_rid) if default_rid else None
-    member = event.member
-    before = event.old_member or member
 
-    if should_welcome(
-        mode,
-        before_pending=before.is_pending is True,
-        after_pending=member.is_pending is True,
-        before_role_ids=set(map(int, before.role_ids)),
-        after_role_ids=set(map(int, member.role_ids)),
-        monitor_rid=monitor_rid,
-        member_id=member.id,
-        last_welcomed_id=last_welcomed_id,
-    ):
-        if mode is WelcomeModeEnum.PENDING:
-            last_welcomed_id = member.id  # race guard
-        await _send_welcome(channel, member, message)
-        if mode is WelcomeModeEnum.PENDING and role:
-            await bot.rest.add_role_to_member(
-                event.guild_id, member.id, role.id
-            )
+    async with _welcome_lock:
+        if should_welcome(
+            mode,
+            before_pending=before.is_pending is True,
+            after_pending=member.is_pending is True,
+            before_role_ids=set(map(int, before.role_ids)),
+            after_role_ids=set(map(int, member.role_ids)),
+            monitor_rid=monitor_rid,
+            member_id=member.id,
+            last_welcomed_id=last_welcomed_id,
+            joined=joined,
+            before_unknown=before_unknown,
+        ):
+            if mode is WelcomeModeEnum.PENDING:
+                last_welcomed_id = member.id  # race guard
+            await _send_welcome(channel, member, message)
+            if mode is WelcomeModeEnum.PENDING and role:
+                await bot.rest.add_role_to_member(
+                    member.guild_id, member.id, role.id
+                )
 
 
 async def _send_welcome(

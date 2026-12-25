@@ -947,6 +947,21 @@ class FakeMemberUpdateEvent:
         self.app = app
 
 
+class FakeMemberCreateEvent:
+    """hikari.MemberCreateEvent stand-in for the welcome listener."""
+
+    def __init__(
+        self,
+        *,
+        member: FakeMember,
+        guild_id: int = 2,
+        app: Any = None,
+    ) -> None:
+        self.member = member
+        self.guild_id = guild_id
+        self.app = app
+
+
 class FakeComponentInteraction:
     """hikari.ComponentInteraction stand-in for persistent-button handlers."""
 
